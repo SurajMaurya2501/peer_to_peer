@@ -8,6 +8,9 @@ export type PeerConnectionStatus =
   | 'disconnected'
   | 'failed';
 
+/** 'direct' = WebRTC DataChannel, 'relay' = file data forwarded through the signaling server */
+export type TransportMode = 'direct' | 'relay';
+
 export type TransferDirection = 'sending' | 'receiving';
 
 export type TransferStatus =
@@ -48,6 +51,13 @@ export interface FileMetaAckMessage {
   id: string;
 }
 
+/** Receiver -> sender flow-control acknowledgement (relay mode only) */
+export interface FileAckMessage {
+  type: 'file-ack';
+  id: string;
+  received: number;
+}
+
 export interface FileCompleteMessage {
   type: 'file-complete';
   id: string;
@@ -59,11 +69,18 @@ export interface FileCancelMessage {
   reason?: string;
 }
 
+export interface RelayHelloMessage {
+  type: 'relay-hello';
+}
+
 export type DataChannelControlMessage =
   | FileMetaMessage
   | FileMetaAckMessage
+  | FileAckMessage
   | FileCompleteMessage
   | FileCancelMessage;
+
+export type RelayControlMessage = DataChannelControlMessage | RelayHelloMessage;
 
 export interface NotificationBanner {
   id: string;

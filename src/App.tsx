@@ -12,6 +12,7 @@ export default function App() {
     lastRemotePeerId,
     signalingStatus,
     peerStatus,
+    transport,
     transfers,
     banner,
     dismissBanner,
@@ -51,6 +52,7 @@ export default function App() {
             peerStatus={peerStatus}
             signalingStatus={signalingStatus}
             remotePeerId={remotePeerId}
+            transport={transport}
           />
         </header>
 
@@ -87,6 +89,7 @@ export default function App() {
             lastRemotePeerId={lastRemotePeerId}
             signalingStatus={signalingStatus}
             peerStatus={peerStatus}
+            transport={transport}
             onConnect={(target) => void connectToPeer(target)}
             onDisconnect={disconnectPeer}
             onReconnectLast={reconnectLastPeer}

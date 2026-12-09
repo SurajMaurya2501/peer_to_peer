@@ -1,9 +1,10 @@
-import type { PeerConnectionStatus, SignalingStatus } from '../types/p2p';
+import type { PeerConnectionStatus, SignalingStatus, TransportMode } from '../types/p2p';
 
 interface StatusBadgeProps {
   peerStatus: PeerConnectionStatus;
   signalingStatus: SignalingStatus;
   remotePeerId: string | null;
+  transport: TransportMode;
 }
 
 const PEER_STATE_CONFIG: Record<
@@ -71,9 +72,16 @@ const SIGNALING_STATE_CONFIG: Record<
   },
 };
 
-export function StatusBadge({ peerStatus, signalingStatus, remotePeerId }: StatusBadgeProps) {
+export function StatusBadge({
+  peerStatus,
+  signalingStatus,
+  remotePeerId,
+  transport,
+}: StatusBadgeProps) {
   const peerCfg = PEER_STATE_CONFIG[peerStatus];
   const sigCfg = SIGNALING_STATE_CONFIG[signalingStatus];
+  const peerLabel =
+    peerStatus === 'connected' && transport === 'relay' ? 'Relay Connected (slower)' : peerCfg.label;
 
   return (
     <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -91,7 +99,7 @@ export function StatusBadge({ peerStatus, signalingStatus, remotePeerId }: Statu
           <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ${peerCfg.dotClass}`} />
         </span>
         <span>
-          {peerCfg.label}
+          {peerLabel}
           {peerStatus === 'connected' && remotePeerId ? ` · ${remotePeerId}` : ''}
         </span>
       </div>

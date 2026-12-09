@@ -4,15 +4,23 @@ import type {
   FileTransferItem,
   NotificationBanner,
   PeerConnectionStatus,
+  RelayControlMessage,
   SignalingStatus,
+  TransportMode,
 } from '../types/p2p';
 import { createTransferId, triggerFileDownload } from '../utils/format';
 
-const CHUNK_HEADER_BYTES = 4; // 4-byte Uint32 chunk index for unordered reliable delivery
-const TARGET_CHUNK_SIZE = 256 * 1024; // Up to 256 KB chunks (auto-capped by SCTP maxMessageSize)
-const READ_BLOCK_SIZE = 4 * 1024 * 1024; // 4 MB double-buffered FileReader blocks
-const MAX_BUFFERED_AMOUNT = 8 * 1024 * 1024; // 8 MB high-water mark (Chrome SCTP limit is 16 MB)
-const BUFFERED_LOW_THRESHOLD = 4 * 1024 * 1024; // 4 MB low-water mark to keep WAN links saturated
+const CHUNK_HEADER_BYTES = 4; // Uint32 chunk index (little-endian)
+const PEER_ID_BYTES = 9; // Peer IDs are always "XXXX-XXXX"
+const RELAY_PREFIX_BYTES = PEER_ID_BYTES; // Relay frames: [peer ID][chunk index][payload]
+const TARGET_CHUNK_SIZE = 256 * 1024; // Max packet size (auto-capped by SCTP on direct links)
+const FALLBACK_PACKET_SIZE = 64 * 1024;
+const READ_BLOCK_SIZE = 4 * 1024 * 1024; // FileReader block size (double-buffered)
+const MAX_BUFFERED_AMOUNT = 8 * 1024 * 1024; // Direct DataChannel high-water mark
+const BUFFERED_LOW_THRESHOLD = 4 * 1024 * 1024; // Direct DataChannel low-water mark
+const RELAY_WINDOW_CHUNKS = 32; // Max unacknowledged chunks in flight via relay (~8 MB)
+const RELAY_ACK_EVERY = 8; // Receiver acknowledges every N relayed chunks
+const ACK_TIMEOUT_MS = 15000;
 const PROGRESS_THROTTLE_MS = 100;
 const ICE_DISCONNECT_GRACE_MS = 6000;
 const CONNECT_TIMEOUT_MS = 20000;
@@ -25,6 +33,9 @@ const RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 function getSignalingUrl(): string {
   const customUrl = import.meta.env.VITE_SIGNALING_URL as string | undefined;
   if (customUrl && customUrl.trim().length > 0) {
@@ -32,11 +43,6 @@ function getSignalingUrl(): string {
   }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${protocol}//${window.location.host}/ws`;
-}
-
-interface QueuedOutgoingFile {
-  id: string;
-  file: File;
 }
 
 interface IncomingTransferState {
@@ -52,12 +58,37 @@ interface IncomingTransferState {
   lastProgressUpdate: number;
 }
 
+interface QueuedOutgoingFile {
+  id: string;
+  file: File;
+}
+
+interface PendingWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+interface CapacityWaiter extends PendingWaiter {
+  timer: number;
+}
+
+interface AckWaiter extends PendingWaiter {
+  id: string;
+}
+
+interface RelayCredit {
+  id: string;
+  sent: number;
+  acked: number;
+}
+
 export function useWebRTCFileTransfer() {
   const [peerId, setPeerId] = useState<string>('');
   const [remotePeerId, setRemotePeerId] = useState<string | null>(null);
   const [lastRemotePeerId, setLastRemotePeerId] = useState<string | null>(null);
   const [signalingStatus, setSignalingStatus] = useState<SignalingStatus>('connecting');
   const [peerStatus, setPeerStatus] = useState<PeerConnectionStatus>('idle');
+  const [transport, setTransport] = useState<TransportMode>('direct');
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [banner, setBanner] = useState<NotificationBanner | null>(null);
 
@@ -65,6 +96,7 @@ export function useWebRTCFileTransfer() {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const remotePeerIdRef = useRef<string | null>(null);
+  const relayPeerRef = useRef<string | null>(null); // Non-null when files flow through the signaling server
   const pendingIceCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
 
   const reconnectTimerRef = useRef<number | null>(null);
@@ -81,11 +113,9 @@ export function useWebRTCFileTransfer() {
   const activeFileReaderRef = useRef<FileReader | null>(null);
   const cancelActiveSendRef = useRef<boolean>(false);
   const incomingRef = useRef<IncomingTransferState | null>(null);
-  const metaAckWaiterRef = useRef<{
-    id: string;
-    resolve: () => void;
-    reject: (err: Error) => void;
-  } | null>(null);
+  const metaAckWaiterRef = useRef<AckWaiter | null>(null);
+  const relayCreditRef = useRef<RelayCredit>({ id: '', sent: 0, acked: 0 });
+  const relayCapacityWaiterRef = useRef<CapacityWaiter | null>(null);
   const createdUrlsRef = useRef<string[]>([]);
 
   const showBanner = useCallback((level: NotificationBanner['level'], message: string) => {
@@ -118,100 +148,124 @@ export function useWebRTCFileTransfer() {
     }
   }, []);
 
-  const abortActiveTransfers = useCallback((reason: string) => {
-    cancelActiveSendRef.current = true;
-    if (metaAckWaiterRef.current) {
-      metaAckWaiterRef.current.reject(new Error('CONNECTION_LOST'));
-      metaAckWaiterRef.current = null;
-    }
-    if (activeFileReaderRef.current) {
-      try {
-        activeFileReaderRef.current.abort();
-      } catch {
-        // Ignore abort errors
-      }
-      activeFileReaderRef.current = null;
-    }
-
-    const activeOutId = activeOutgoingIdRef.current;
-    const queuedIds = sendQueueRef.current.map((q) => q.id);
-    sendQueueRef.current = [];
-    isSendingRef.current = false;
-    activeOutgoingIdRef.current = null;
-
-    const activeInId = incomingRef.current?.id ?? null;
-    incomingRef.current = null;
-
-    const affectedIds = new Set<string>();
-    if (activeOutId) affectedIds.add(activeOutId);
-    if (activeInId) affectedIds.add(activeInId);
-    queuedIds.forEach((id) => affectedIds.add(id));
-
-    if (affectedIds.size > 0) {
-      setTransfers((prev) =>
-        prev.map((item) => {
-          if (
-            affectedIds.has(item.id) &&
-            (item.status === 'transferring' || item.status === 'queued')
-          ) {
-            return {
-              ...item,
-              status: 'interrupted',
-              speedBytesPerSec: 0,
-              errorMessage: reason,
-            };
-          }
-          return item;
-        })
-      );
+  const settleRelayWaiter = useCallback((error?: Error) => {
+    const waiter = relayCapacityWaiterRef.current;
+    if (!waiter) return;
+    relayCapacityWaiterRef.current = null;
+    window.clearTimeout(waiter.timer);
+    if (error) {
+      waiter.reject(error);
+    } else {
+      waiter.resolve();
     }
   }, []);
 
+  const abortActiveTransfers = useCallback(
+    (reason: string) => {
+      cancelActiveSendRef.current = true;
+      settleRelayWaiter(new Error('CONNECTION_LOST'));
+
+      if (metaAckWaiterRef.current) {
+        metaAckWaiterRef.current.reject(new Error('CONNECTION_LOST'));
+        metaAckWaiterRef.current = null;
+      }
+      if (activeFileReaderRef.current) {
+        try {
+          activeFileReaderRef.current.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        activeFileReaderRef.current = null;
+      }
+
+      const activeOutId = activeOutgoingIdRef.current;
+      const queuedIds = sendQueueRef.current.map((q) => q.id);
+      sendQueueRef.current = [];
+      isSendingRef.current = false;
+      activeOutgoingIdRef.current = null;
+
+      const activeInId = incomingRef.current?.id ?? null;
+      incomingRef.current = null;
+
+      const affectedIds = new Set<string>();
+      if (activeOutId) affectedIds.add(activeOutId);
+      if (activeInId) affectedIds.add(activeInId);
+      queuedIds.forEach((id) => affectedIds.add(id));
+
+      if (affectedIds.size > 0) {
+        setTransfers((prev) =>
+          prev.map((item) => {
+            if (
+              affectedIds.has(item.id) &&
+              (item.status === 'transferring' || item.status === 'queued')
+            ) {
+              return {
+                ...item,
+                status: 'interrupted',
+                speedBytesPerSec: 0,
+                errorMessage: reason,
+              };
+            }
+            return item;
+          })
+        );
+      }
+    },
+    [settleRelayWaiter]
+  );
+
+  /** Tears down the RTCPeerConnection / DataChannel only (keeps the remote peer identity). */
+  const closePeerTransport = useCallback(() => {
+    clearTimers();
+
+    const dc = dcRef.current;
+    if (dc) {
+      dc.onopen = null;
+      dc.onclose = null;
+      dc.onerror = null;
+      dc.onmessage = null;
+      dc.onbufferedamountlow = null;
+      try {
+        if (dc.readyState === 'open' || dc.readyState === 'connecting') {
+          dc.close();
+        }
+      } catch {
+        // Ignore close errors
+      }
+      dcRef.current = null;
+    }
+
+    const pc = pcRef.current;
+    if (pc) {
+      pc.onicecandidate = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.ondatachannel = null;
+      try {
+        pc.close();
+      } catch {
+        // Ignore close errors
+      }
+      pcRef.current = null;
+    }
+
+    pendingIceCandidatesRef.current = [];
+  }, [clearTimers]);
+
   const cleanupPeerConnection = useCallback(
     (nextStatus: PeerConnectionStatus, dropReason?: string) => {
-      clearTimers();
-
       if (dropReason) {
         abortActiveTransfers(dropReason);
       }
 
-      if (dcRef.current) {
-        const dc = dcRef.current;
-        dc.onopen = null;
-        dc.onclose = null;
-        dc.onerror = null;
-        dc.onmessage = null;
-        dc.onbufferedamountlow = null;
-        try {
-          if (dc.readyState === 'open' || dc.readyState === 'connecting') {
-            dc.close();
-          }
-        } catch {
-          // Ignore close errors
-        }
-        dcRef.current = null;
-      }
-
-      if (pcRef.current) {
-        const pc = pcRef.current;
-        pc.onicecandidate = null;
-        pc.oniceconnectionstatechange = null;
-        pc.onconnectionstatechange = null;
-        pc.ondatachannel = null;
-        try {
-          pc.close();
-        } catch {
-          // Ignore close errors
-        }
-        pcRef.current = null;
-      }
-
-      pendingIceCandidatesRef.current = [];
+      closePeerTransport();
+      relayPeerRef.current = null;
       remotePeerIdRef.current = null;
       setRemotePeerId(null);
+      setTransport('direct');
       setPeerStatus(nextStatus);
     },
-    [abortActiveTransfers, clearTimers]
+    [abortActiveTransfers, closePeerTransport]
   );
 
   const sendSignal = useCallback((payload: Record<string, unknown>): boolean => {
@@ -222,6 +276,23 @@ export function useWebRTCFileTransfer() {
     ws.send(JSON.stringify(payload));
     return true;
   }, []);
+
+  /** Sends a control message over the DataChannel, or via the signaling relay when in relay mode. */
+  const sendControlToPeer = useCallback(
+    (msg: DataChannelControlMessage): boolean => {
+      const relayPeer = relayPeerRef.current;
+      if (relayPeer) {
+        return sendSignal({ type: 'relay-control', target: relayPeer, payload: msg });
+      }
+      const dc = dcRef.current;
+      if (dc && dc.readyState === 'open') {
+        dc.send(JSON.stringify(msg));
+        return true;
+      }
+      return false;
+    },
+    [sendSignal]
+  );
 
   const finalizeIncomingTransfer = useCallback(
     (current: IncomingTransferState) => {
@@ -284,13 +355,10 @@ export function useWebRTCFileTransfer() {
 
         setTransfers((prev) => [newItem, ...prev]);
 
-        // Acknowledge metadata so sender starts streaming unordered chunks
-        if (dcRef.current?.readyState === 'open') {
-          const ack: DataChannelControlMessage = { type: 'file-meta-ack', id: msg.id };
-          dcRef.current.send(JSON.stringify(ack));
-        }
+        // Acknowledge metadata so the sender starts streaming chunks
+        sendControlToPeer({ type: 'file-meta-ack', id: msg.id });
 
-        // Empty 0-byte file completes immediately
+        // Empty file completes immediately
         if (msg.totalChunks === 0) {
           finalizeIncomingTransfer(incoming);
         }
@@ -298,9 +366,20 @@ export function useWebRTCFileTransfer() {
       }
 
       if (msg.type === 'file-meta-ack') {
-        if (metaAckWaiterRef.current && metaAckWaiterRef.current.id === msg.id) {
-          metaAckWaiterRef.current.resolve();
+        const waiter = metaAckWaiterRef.current;
+        if (waiter && waiter.id === msg.id) {
           metaAckWaiterRef.current = null;
+          waiter.resolve();
+        }
+        return;
+      }
+
+      if (msg.type === 'file-ack') {
+        const credit = relayCreditRef.current;
+        if (credit.id !== msg.id) return;
+        credit.acked = Math.max(credit.acked, msg.received);
+        if (credit.sent - credit.acked < RELAY_WINDOW_CHUNKS) {
+          settleRelayWaiter();
         }
         return;
       }
@@ -308,6 +387,7 @@ export function useWebRTCFileTransfer() {
       if (msg.type === 'file-complete') {
         const current = incomingRef.current;
         if (!current || current.id !== msg.id) return;
+        // With unordered delivery, the final chunk may still be in transit; it finalizes then
         if (current.receivedChunks >= current.totalChunks) {
           finalizeIncomingTransfer(current);
         }
@@ -327,20 +407,21 @@ export function useWebRTCFileTransfer() {
         }));
       }
     },
-    [finalizeIncomingTransfer, updateTransfer]
+    [finalizeIncomingTransfer, sendControlToPeer, settleRelayWaiter, updateTransfer]
   );
 
+  /** Handles a chunk packet: [4-byte index][payload], starting at `offset`. */
   const handleBinaryChunk = useCallback(
-    (packet: ArrayBuffer) => {
+    (packet: ArrayBuffer, offset = 0) => {
       const current = incomingRef.current;
-      if (!current || packet.byteLength < CHUNK_HEADER_BYTES) return;
+      if (!current || packet.byteLength < offset + CHUNK_HEADER_BYTES) return;
 
-      const chunkIndex = new DataView(packet, 0, CHUNK_HEADER_BYTES).getUint32(0, true);
+      const chunkIndex = new DataView(packet, offset, CHUNK_HEADER_BYTES).getUint32(0, true);
       if (chunkIndex >= current.totalChunks || current.chunks[chunkIndex] !== undefined) {
         return;
       }
 
-      const payload = new Uint8Array(packet, CHUNK_HEADER_BYTES);
+      const payload = new Uint8Array(packet, offset + CHUNK_HEADER_BYTES);
       current.chunks[chunkIndex] = payload;
       current.receivedChunks += 1;
       current.receivedBytes += payload.byteLength;
@@ -374,6 +455,73 @@ export function useWebRTCFileTransfer() {
     [finalizeIncomingTransfer, updateTransfer]
   );
 
+  /** Handles a relayed frame: [sender peer ID][chunk index][payload] (rewritten by the server). */
+  const handleRelayFrame = useCallback(
+    (frame: ArrayBuffer) => {
+      if (frame.byteLength < RELAY_PREFIX_BYTES + CHUNK_HEADER_BYTES) return;
+
+      const from = textDecoder.decode(new Uint8Array(frame, 0, PEER_ID_BYTES));
+      if (from !== relayPeerRef.current) return;
+
+      const current = incomingRef.current;
+      if (!current) return;
+
+      handleBinaryChunk(frame, RELAY_PREFIX_BYTES);
+
+      const latest = incomingRef.current;
+      if (latest && latest.id === current.id && latest.receivedChunks % RELAY_ACK_EVERY === 0) {
+        sendControlToPeer({ type: 'file-ack', id: current.id, received: latest.receivedChunks });
+      }
+    },
+    [handleBinaryChunk, sendControlToPeer]
+  );
+
+  /** Switches the session to relaying file data through the signaling server. */
+  const enterRelayMode = useCallback(
+    (peer: string) => {
+      if (relayPeerRef.current === peer) return;
+
+      if (wsRef.current?.readyState !== WebSocket.OPEN) {
+        cleanupPeerConnection('failed');
+        showBanner('error', `Could not reach ${peer}: the signaling server is offline.`);
+        return;
+      }
+
+      closePeerTransport();
+      relayPeerRef.current = peer;
+      remotePeerIdRef.current = peer;
+      setRemotePeerId(peer);
+      setLastRemotePeerId(peer);
+      setTransport('relay');
+      setPeerStatus('connected');
+
+      // Tell the other side to switch too
+      sendSignal({ type: 'relay-control', target: peer, payload: { type: 'relay-hello' } });
+
+      showBanner(
+        'warning',
+        'Direct connection was blocked by the network. Files are relayed through the signaling server, so transfers will be slower.'
+      );
+    },
+    [cleanupPeerConnection, closePeerTransport, sendSignal, showBanner]
+  );
+
+  const handleRelayControl = useCallback(
+    (from: string, payload: RelayControlMessage) => {
+      if (payload.type === 'relay-hello') {
+        const directOpen = dcRef.current?.readyState === 'open' && remotePeerIdRef.current === from;
+        if (!directOpen) {
+          enterRelayMode(from);
+        }
+        return;
+      }
+
+      if (relayPeerRef.current !== from) return;
+      handleControlMessage(payload);
+    },
+    [enterRelayMode, handleControlMessage]
+  );
+
   const setupDataChannel = useCallback(
     (dc: RTCDataChannel) => {
       dc.binaryType = 'arraybuffer';
@@ -382,6 +530,7 @@ export function useWebRTCFileTransfer() {
 
       dc.onopen = () => {
         clearTimers();
+        setTransport('direct');
         setPeerStatus('connected');
         const connectedTo = remotePeerIdRef.current;
         if (connectedTo) {
@@ -439,14 +588,10 @@ export function useWebRTCFileTransfer() {
       setRemotePeerId(targetPeerId);
       setLastRemotePeerId(targetPeerId);
 
-      // Guard against hanging handshakes (e.g., strict NAT/firewall)
+      // If the direct link isn't established in time (e.g. firewall/NAT), fall back to the signaling relay
       connectTimeoutRef.current = window.setTimeout(() => {
         if (pcRef.current === pc && dcRef.current?.readyState !== 'open') {
-          cleanupPeerConnection('failed', 'Connection timed out');
-          showBanner(
-            'error',
-            `Could not establish a direct connection to ${targetPeerId}. Both peers may be behind restrictive firewalls.`
-          );
+          enterRelayMode(targetPeerId);
         }
       }, CONNECT_TIMEOUT_MS);
 
@@ -496,22 +641,23 @@ export function useWebRTCFileTransfer() {
           return;
         }
 
-        if (state === 'failed' || state === 'closed') {
+        if (state === 'failed') {
+          // No direct path could be found (NAT/firewall): relay through the signaling server instead
+          enterRelayMode(targetPeerId);
+          return;
+        }
+
+        if (state === 'closed') {
           const droppedPeer = remotePeerIdRef.current;
-          cleanupPeerConnection(state === 'failed' ? 'failed' : 'disconnected', 'Peer connection failed');
-          showBanner(
-            'error',
-            `Connection to ${droppedPeer ?? 'remote peer'} dropped. You can reconnect when ready.`
-          );
+          cleanupPeerConnection('disconnected', 'Peer connection closed');
+          showBanner('error', `Connection to ${droppedPeer ?? 'remote peer'} closed.`);
         }
       };
 
       pc.onconnectionstatechange = () => {
         if (pcRef.current !== pc) return;
         if (pc.connectionState === 'failed') {
-          const droppedPeer = remotePeerIdRef.current;
-          cleanupPeerConnection('failed', 'WebRTC connection failed');
-          showBanner('error', `WebRTC connection to ${droppedPeer ?? 'remote peer'} failed.`);
+          enterRelayMode(targetPeerId);
         }
       };
 
@@ -521,7 +667,7 @@ export function useWebRTCFileTransfer() {
 
       return pc;
     },
-    [cleanupPeerConnection, sendSignal, setupDataChannel, showBanner]
+    [cleanupPeerConnection, enterRelayMode, sendSignal, setupDataChannel, showBanner]
   );
 
   const flushIceCandidates = useCallback(async (pc: RTCPeerConnection) => {
@@ -542,6 +688,8 @@ export function useWebRTCFileTransfer() {
         type: string;
         peerId?: string;
         from?: string;
+        target?: string;
+        code?: string;
         payload?: unknown;
         message?: string;
         reason?: string;
@@ -616,6 +764,12 @@ export function useWebRTCFileTransfer() {
           break;
         }
 
+        case 'relay-control': {
+          if (!msg.from || !msg.payload) return;
+          handleRelayControl(msg.from, msg.payload as RelayControlMessage);
+          break;
+        }
+
         case 'peer-left': {
           if (msg.from && remotePeerIdRef.current === msg.from) {
             cleanupPeerConnection('disconnected', msg.reason || 'Remote peer disconnected');
@@ -625,6 +779,11 @@ export function useWebRTCFileTransfer() {
         }
 
         case 'error': {
+          if (msg.code === 'PEER_NOT_FOUND' && msg.target && msg.target === relayPeerRef.current) {
+            cleanupPeerConnection('disconnected', 'Peer went offline');
+            showBanner('warning', `${msg.target} is offline.`);
+            break;
+          }
           if (pcRef.current && dcRef.current?.readyState !== 'open') {
             cleanupPeerConnection('idle');
           }
@@ -633,7 +792,14 @@ export function useWebRTCFileTransfer() {
         }
       }
     },
-    [cleanupPeerConnection, createPeerConnection, flushIceCandidates, sendSignal, showBanner]
+    [
+      cleanupPeerConnection,
+      createPeerConnection,
+      flushIceCandidates,
+      handleRelayControl,
+      sendSignal,
+      showBanner,
+    ]
   );
 
   // Establish & auto-reconnect WebSocket signaling connection
@@ -647,6 +813,7 @@ export function useWebRTCFileTransfer() {
       setSignalingStatus(reconnectAttemptsRef.current > 0 ? 'reconnecting' : 'connecting');
 
       const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -666,6 +833,10 @@ export function useWebRTCFileTransfer() {
       ws.onmessage = (event) => {
         if (typeof event.data === 'string') {
           void handleSignalingMessage(event.data);
+          return;
+        }
+        if (event.data instanceof ArrayBuffer) {
+          handleRelayFrame(event.data);
         }
       };
 
@@ -676,6 +847,13 @@ export function useWebRTCFileTransfer() {
         }
 
         if (isUnmountedRef.current) return;
+
+        // Relay traffic runs over this socket, so it's gone too
+        if (relayPeerRef.current) {
+          const lostPeer = relayPeerRef.current;
+          cleanupPeerConnection('disconnected', 'Signaling connection lost');
+          showBanner('error', `Lost the relay connection to ${lostPeer}. Reconnect when ready.`);
+        }
 
         setSignalingStatus('reconnecting');
         const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 10000);
@@ -729,7 +907,7 @@ export function useWebRTCFileTransfer() {
       createdUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       createdUrlsRef.current = [];
     };
-  }, [cleanupPeerConnection, handleSignalingMessage]);
+  }, [cleanupPeerConnection, handleRelayFrame, handleSignalingMessage, showBanner]);
 
   const connectToPeer = useCallback(
     async (rawTargetId: string) => {
@@ -751,7 +929,7 @@ export function useWebRTCFileTransfer() {
 
       try {
         const pc = createPeerConnection(targetId);
-        // Unordered + reliable (no maxRetransmits) eliminates SCTP head-of-line blocking on WAN/Wi-Fi
+        // Unordered + reliable: a lost packet doesn't stall the chunks behind it
         const dc = pc.createDataChannel('file-transfer', { ordered: false });
         setupDataChannel(dc);
 
@@ -802,7 +980,7 @@ export function useWebRTCFileTransfer() {
     }
   }, [connectToPeer, lastRemotePeerId]);
 
-  // Helper: read one slice via FileReader API
+  // Helper: read one block via FileReader API
   const readSliceAsArrayBuffer = useCallback((slice: Blob): Promise<ArrayBuffer> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -865,13 +1043,34 @@ export function useWebRTCFileTransfer() {
     });
   }, []);
 
+  // Helper: wait until the relay has room in its acknowledgement window
+  const waitForRelayCapacity = useCallback((): Promise<void> => {
+    const credit = relayCreditRef.current;
+    if (credit.sent - credit.acked < RELAY_WINDOW_CHUNKS) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(
+        () => settleRelayWaiter(new Error('CONNECTION_LOST')),
+        ACK_TIMEOUT_MS
+      );
+      relayCapacityWaiterRef.current = { resolve, reject, timer };
+    });
+  }, [settleRelayWaiter]);
+
   const processSendQueue = useCallback(async () => {
     if (isSendingRef.current) return;
     isSendingRef.current = true;
 
     while (sendQueueRef.current.length > 0) {
-      const dc = dcRef.current;
-      if (!dc || dc.readyState !== 'open') {
+      const relayPeer = relayPeerRef.current;
+      const dc = relayPeer ? null : dcRef.current;
+      const transportReady = () =>
+        relayPeer
+          ? wsRef.current?.readyState === WebSocket.OPEN
+          : dcRef.current?.readyState === 'open';
+
+      if (!transportReady()) {
         abortActiveTransfers('Connection closed before transfer could start');
         break;
       }
@@ -881,16 +1080,26 @@ export function useWebRTCFileTransfer() {
       activeOutgoingIdRef.current = id;
       cancelActiveSendRef.current = false;
 
-      const sctpMax = pcRef.current?.sctp?.maxMessageSize;
-      const maxPacketSize =
-        sctpMax && sctpMax > CHUNK_HEADER_BYTES
+      // Relay packets carry the target peer ID in front of each chunk
+      const prefix = relayPeer ? RELAY_PREFIX_BYTES : 0;
+      const sctpMax = dc ? pcRef.current?.sctp?.maxMessageSize : undefined;
+      const maxPacketSize = relayPeer
+        ? TARGET_CHUNK_SIZE
+        : sctpMax && sctpMax > CHUNK_HEADER_BYTES
           ? Math.min(TARGET_CHUNK_SIZE, sctpMax)
-          : 64 * 1024;
+          : FALLBACK_PACKET_SIZE;
       const payloadSize = maxPacketSize - CHUNK_HEADER_BYTES;
 
       const totalChunks = file.size > 0 ? Math.ceil(file.size / payloadSize) : 0;
+      // Block size is a multiple of payloadSize so every chunk except the last is full-sized
+      const alignedBlockSize = Math.max(
+        payloadSize,
+        Math.floor(READ_BLOCK_SIZE / payloadSize) * payloadSize
+      );
       const startedAt = performance.now();
       let lastProgressUpdate = 0;
+
+      relayCreditRef.current = { id, sent: 0, acked: 0 };
 
       updateTransfer(id, (item) => ({
         ...item,
@@ -899,106 +1108,114 @@ export function useWebRTCFileTransfer() {
       }));
 
       try {
-        // Send file metadata and wait for receiver ack so unordered chunks map cleanly to preallocated slots
+        // Send metadata and wait for the receiver's acknowledgement before streaming chunks
         const ackPromise = new Promise<void>((resolve, reject) => {
-          metaAckWaiterRef.current = { id, resolve, reject };
+          const timer = window.setTimeout(() => {
+            metaAckWaiterRef.current = null;
+            reject(new Error('Receiver did not respond to the transfer request'));
+          }, ACK_TIMEOUT_MS);
+          metaAckWaiterRef.current = {
+            id,
+            resolve: () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            reject: (err) => {
+              window.clearTimeout(timer);
+              reject(err);
+            },
+          };
         });
+        ackPromise.catch(() => undefined); // Handled below; avoids unhandled-rejection noise on early exit
 
-        const metaMsg: DataChannelControlMessage = {
+        const metaSent = sendControlToPeer({
           type: 'file-meta',
           id,
           name: file.name,
           size: file.size,
           mimeType: file.type || 'application/octet-stream',
           totalChunks,
-        };
-        dc.send(JSON.stringify(metaMsg));
+        });
+        if (!metaSent) throw new Error('CONNECTION_LOST');
         await ackPromise;
 
-        // Reusable packet buffer avoids per-chunk allocations during streaming
-        const packetBuf = new ArrayBuffer(maxPacketSize);
+        const packetBuf = new ArrayBuffer(prefix + maxPacketSize);
         const packetView = new Uint8Array(packetBuf);
-        const packetHeader = new DataView(packetBuf, 0, CHUNK_HEADER_BYTES);
+        const packetDv = new DataView(packetBuf);
+        if (relayPeer) {
+          packetView.set(textEncoder.encode(relayPeer).subarray(0, PEER_ID_BYTES), 0);
+        }
 
-        // Align FileReader block reads to an exact multiple of payloadSize for zero cross-block stitching
-        const alignedBlockSize = Math.max(
-          payloadSize,
-          Math.floor(READ_BLOCK_SIZE / payloadSize) * payloadSize
-        );
+        const startRead = (offset: number): Promise<ArrayBuffer> => {
+          const pending = readSliceAsArrayBuffer(
+            file.slice(offset, offset + alignedBlockSize)
+          );
+          pending.catch(() => undefined);
+          return pending;
+        };
 
-        let readOffset = 0;
-        let sentOffset = 0;
+        // Double-buffered: read the next FileReader block while the current one is being sent
+        let readOffset = alignedBlockSize;
+        let nextBlock: Promise<ArrayBuffer> | null = file.size > 0 ? startRead(0) : null;
+        let sentBytes = 0;
         let chunkIndex = 0;
 
-        // Double-buffered prefetch: start reading first block immediately
-        let nextBlockPromise: Promise<ArrayBuffer> | null =
-          readOffset < file.size
-            ? readSliceAsArrayBuffer(file.slice(readOffset, readOffset + alignedBlockSize))
-            : null;
-        readOffset += alignedBlockSize;
+        while (nextBlock !== null) {
+          if (cancelActiveSendRef.current) throw new Error('CANCELLED');
+          const blockBuffer = await nextBlock;
+          if (cancelActiveSendRef.current) throw new Error('CANCELLED');
 
-        while (nextBlockPromise !== null) {
-          if (cancelActiveSendRef.current) {
-            throw new Error('CANCELLED');
-          }
-          if (dc.readyState !== 'open') {
-            throw new Error('CONNECTION_LOST');
-          }
-
-          const blockBuffer = await nextBlockPromise;
-
-          // Prefetch the next block from disk while we stream the current block over WebRTC
-          if (readOffset < file.size && !cancelActiveSendRef.current) {
-            nextBlockPromise = readSliceAsArrayBuffer(
-              file.slice(readOffset, readOffset + alignedBlockSize)
-            );
-            readOffset += alignedBlockSize;
-          } else {
-            nextBlockPromise = null;
-          }
+          nextBlock = readOffset < file.size ? startRead(readOffset) : null;
+          readOffset += alignedBlockSize;
 
           const blockBytes = new Uint8Array(blockBuffer);
           let blockOffset = 0;
 
           while (blockOffset < blockBytes.byteLength) {
-            if (cancelActiveSendRef.current) {
-              throw new Error('CANCELLED');
-            }
-            if (dc.readyState !== 'open') {
-              throw new Error('CONNECTION_LOST');
-            }
+            if (cancelActiveSendRef.current) throw new Error('CANCELLED');
+            if (!transportReady()) throw new Error('CONNECTION_LOST');
 
-            if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+            if (dc && dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
               await waitForBufferDrain(dc);
             }
+            if (relayPeer) {
+              await waitForRelayCapacity();
+            }
 
-            if (cancelActiveSendRef.current) {
-              throw new Error('CANCELLED');
-            }
-            if (dc.readyState !== 'open') {
-              throw new Error('CONNECTION_LOST');
-            }
+            if (cancelActiveSendRef.current) throw new Error('CANCELLED');
+            if (!transportReady()) throw new Error('CONNECTION_LOST');
 
             const end = Math.min(blockOffset + payloadSize, blockBytes.byteLength);
             const sliceLen = end - blockOffset;
 
-            packetHeader.setUint32(0, chunkIndex, true);
-            packetView.set(blockBytes.subarray(blockOffset, end), CHUNK_HEADER_BYTES);
-            dc.send(packetView.subarray(0, CHUNK_HEADER_BYTES + sliceLen));
+            packetDv.setUint32(prefix, chunkIndex, true);
+            packetView.set(blockBytes.subarray(blockOffset, end), prefix + CHUNK_HEADER_BYTES);
+            const frame = packetView.subarray(0, prefix + CHUNK_HEADER_BYTES + sliceLen);
+
+            if (relayPeer) {
+              const ws = wsRef.current;
+              if (!ws) throw new Error('CONNECTION_LOST');
+              ws.send(frame);
+              relayCreditRef.current.sent += 1;
+            } else if (dc) {
+              dc.send(frame);
+            } else {
+              throw new Error('CONNECTION_LOST');
+            }
 
             chunkIndex += 1;
             blockOffset = end;
-            sentOffset += sliceLen;
+            sentBytes += sliceLen;
 
             const now = performance.now();
-            if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS || sentOffset >= file.size) {
+            if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS || sentBytes >= file.size) {
               lastProgressUpdate = now;
               const elapsedSec = Math.max((now - startedAt) / 1000, 0.001);
-              const speed = sentOffset / elapsedSec;
+              const speed = sentBytes / elapsedSec;
               const progress =
-                file.size > 0 ? Math.min(100, Math.round((sentOffset / file.size) * 100)) : 100;
+                file.size > 0 ? Math.min(100, Math.round((sentBytes / file.size) * 100)) : 100;
 
-              const currentOffset = sentOffset;
+              const currentOffset = sentBytes;
               updateTransfer(id, (item) => ({
                 ...item,
                 transferredBytes: currentOffset,
@@ -1009,12 +1226,9 @@ export function useWebRTCFileTransfer() {
           }
         }
 
-        // Notify receiver that all chunks have been sent
-        const completeMsg: DataChannelControlMessage = {
-          type: 'file-complete',
-          id,
-        };
-        dc.send(JSON.stringify(completeMsg));
+        if (!sendControlToPeer({ type: 'file-complete', id })) {
+          throw new Error('CONNECTION_LOST');
+        }
 
         const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.001);
         updateTransfer(id, (item) => ({
@@ -1029,25 +1243,14 @@ export function useWebRTCFileTransfer() {
         const message = err instanceof Error ? err.message : 'Transfer error';
 
         if (message === 'CANCELLED') {
-          if (dc.readyState === 'open') {
-            const cancelMsg: DataChannelControlMessage = {
-              type: 'file-cancel',
-              id,
-              reason: 'Cancelled by sender',
-            };
-            try {
-              dc.send(JSON.stringify(cancelMsg));
-            } catch {
-              // Ignore
-            }
-          }
+          sendControlToPeer({ type: 'file-cancel', id, reason: 'Cancelled by sender' });
           updateTransfer(id, (item) => ({
             ...item,
             status: 'cancelled',
             speedBytesPerSec: 0,
             errorMessage: 'Cancelled',
           }));
-        } else if (message === 'CONNECTION_LOST' || dc.readyState !== 'open') {
+        } else if (message === 'CONNECTION_LOST' || !transportReady()) {
           updateTransfer(id, (item) => ({
             ...item,
             status: 'interrupted',
@@ -1064,23 +1267,36 @@ export function useWebRTCFileTransfer() {
           }));
         }
       } finally {
-        if (metaAckWaiterRef.current && metaAckWaiterRef.current.id === id) {
+        if (metaAckWaiterRef.current?.id === id) {
           metaAckWaiterRef.current = null;
         }
+        settleRelayWaiter(new Error('CANCELLED'));
+        relayCreditRef.current = { id: '', sent: 0, acked: 0 };
         activeOutgoingIdRef.current = null;
         cancelActiveSendRef.current = false;
       }
     }
 
     isSendingRef.current = false;
-  }, [abortActiveTransfers, readSliceAsArrayBuffer, updateTransfer, waitForBufferDrain]);
+  }, [
+    abortActiveTransfers,
+    readSliceAsArrayBuffer,
+    sendControlToPeer,
+    settleRelayWaiter,
+    updateTransfer,
+    waitForBufferDrain,
+    waitForRelayCapacity,
+  ]);
 
   const sendFiles = useCallback(
     (files: FileList | File[]) => {
       const fileArray = Array.from(files);
       if (fileArray.length === 0) return;
 
-      if (dcRef.current?.readyState !== 'open') {
+      const ready = relayPeerRef.current
+        ? wsRef.current?.readyState === WebSocket.OPEN
+        : dcRef.current?.readyState === 'open';
+      if (!ready) {
         showBanner('warning', 'Connect to a peer before sending files.');
         return;
       }
@@ -1113,7 +1329,8 @@ export function useWebRTCFileTransfer() {
     (id: string) => {
       if (activeOutgoingIdRef.current === id) {
         cancelActiveSendRef.current = true;
-        if (metaAckWaiterRef.current && metaAckWaiterRef.current.id === id) {
+        settleRelayWaiter(new Error('CANCELLED'));
+        if (metaAckWaiterRef.current?.id === id) {
           metaAckWaiterRef.current.reject(new Error('CANCELLED'));
           metaAckWaiterRef.current = null;
         }
@@ -1138,7 +1355,7 @@ export function useWebRTCFileTransfer() {
         }));
       }
     },
-    [updateTransfer]
+    [settleRelayWaiter, updateTransfer]
   );
 
   const clearCompletedTransfers = useCallback(() => {
@@ -1162,6 +1379,7 @@ export function useWebRTCFileTransfer() {
     lastRemotePeerId,
     signalingStatus,
     peerStatus,
+    transport,
     transfers,
     banner,
     dismissBanner,

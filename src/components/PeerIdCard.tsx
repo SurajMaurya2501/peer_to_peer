@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Check, Copy, Link2, PlugZap, RefreshCw, Unplug } from 'lucide-react';
-import type { PeerConnectionStatus, SignalingStatus } from '../types/p2p';
+import type { PeerConnectionStatus, SignalingStatus, TransportMode } from '../types/p2p';
 
 interface PeerIdCardProps {
   peerId: string;
@@ -8,6 +8,7 @@ interface PeerIdCardProps {
   lastRemotePeerId: string | null;
   signalingStatus: SignalingStatus;
   peerStatus: PeerConnectionStatus;
+  transport: TransportMode;
   onConnect: (targetId: string) => void;
   onDisconnect: () => void;
   onReconnectLast: () => void;
@@ -19,6 +20,7 @@ export function PeerIdCard({
   lastRemotePeerId,
   signalingStatus,
   peerStatus,
+  transport,
   onConnect,
   onDisconnect,
   onReconnectLast,
@@ -110,7 +112,10 @@ export function PeerIdCard({
               <span>
                 {peerStatus === 'connecting' && `Connecting to ${remotePeerId}...`}
                 {peerStatus === 'reconnecting' && `Recovering connection to ${remotePeerId}...`}
-                {peerStatus === 'connected' && `Direct tunnel open with ${remotePeerId}`}
+                {peerStatus === 'connected' &&
+                  (transport === 'relay'
+                    ? `Relay open with ${remotePeerId} (slower)`
+                    : `Direct tunnel open with ${remotePeerId}`)}
               </span>
             </div>
             <button
