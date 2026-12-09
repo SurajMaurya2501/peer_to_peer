@@ -107,7 +107,7 @@ export default function App() {
             <ShieldCheck className="h-4 w-4 text-emerald-500/80" />
             <span>End-to-end DTLS encrypted via WebRTC DataChannel. Signaling only handles handshake.</span>
           </div>
-          <span>64 KB chunked streaming · Auto-download</span>
+          <span>Up to 256 KB unordered reliable streaming · Auto-download</span>
         </footer>
       </div>
     </div>

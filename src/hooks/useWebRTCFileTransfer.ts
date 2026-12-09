@@ -8,10 +8,11 @@ import type {
 } from '../types/p2p';
 import { createTransferId, triggerFileDownload } from '../utils/format';
 
-const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KB DataChannel chunks (capped by SCTP maxMessageSize)
-const READ_BLOCK_SIZE = 2 * 1024 * 1024; // Read 2 MB blocks via FileReader to minimize async overhead
-const MAX_BUFFERED_AMOUNT = 4 * 1024 * 1024; // 4 MB high-water mark to keep WAN links saturated
-const BUFFERED_LOW_THRESHOLD = 1 * 1024 * 1024; // 1 MB low-water mark to avoid pipeline stalls
+const CHUNK_HEADER_BYTES = 4; // 4-byte Uint32 chunk index for unordered reliable delivery
+const TARGET_CHUNK_SIZE = 256 * 1024; // Up to 256 KB chunks (auto-capped by SCTP maxMessageSize)
+const READ_BLOCK_SIZE = 4 * 1024 * 1024; // 4 MB double-buffered FileReader blocks
+const MAX_BUFFERED_AMOUNT = 8 * 1024 * 1024; // 8 MB high-water mark (Chrome SCTP limit is 16 MB)
+const BUFFERED_LOW_THRESHOLD = 4 * 1024 * 1024; // 4 MB low-water mark to keep WAN links saturated
 const PROGRESS_THROTTLE_MS = 100;
 const ICE_DISCONNECT_GRACE_MS = 6000;
 const CONNECT_TIMEOUT_MS = 20000;
@@ -43,7 +44,9 @@ interface IncomingTransferState {
   name: string;
   size: number;
   mimeType: string;
-  chunks: ArrayBuffer[];
+  totalChunks: number;
+  chunks: Array<Uint8Array | undefined>;
+  receivedChunks: number;
   receivedBytes: number;
   startedAt: number;
   lastProgressUpdate: number;
@@ -78,6 +81,11 @@ export function useWebRTCFileTransfer() {
   const activeFileReaderRef = useRef<FileReader | null>(null);
   const cancelActiveSendRef = useRef<boolean>(false);
   const incomingRef = useRef<IncomingTransferState | null>(null);
+  const metaAckWaiterRef = useRef<{
+    id: string;
+    resolve: () => void;
+    reject: (err: Error) => void;
+  } | null>(null);
   const createdUrlsRef = useRef<string[]>([]);
 
   const showBanner = useCallback((level: NotificationBanner['level'], message: string) => {
@@ -112,6 +120,10 @@ export function useWebRTCFileTransfer() {
 
   const abortActiveTransfers = useCallback((reason: string) => {
     cancelActiveSendRef.current = true;
+    if (metaAckWaiterRef.current) {
+      metaAckWaiterRef.current.reject(new Error('CONNECTION_LOST'));
+      metaAckWaiterRef.current = null;
+    }
     if (activeFileReaderRef.current) {
       try {
         activeFileReaderRef.current.abort();
@@ -211,19 +223,51 @@ export function useWebRTCFileTransfer() {
     return true;
   }, []);
 
+  const finalizeIncomingTransfer = useCallback(
+    (current: IncomingTransferState) => {
+      const orderedParts = current.chunks.filter((c): c is Uint8Array => c !== undefined);
+      const blob = new Blob(orderedParts as BlobPart[], {
+        type: current.mimeType || 'application/octet-stream',
+      });
+      const downloadUrl = triggerFileDownload(blob, current.name);
+      createdUrlsRef.current.push(downloadUrl);
+
+      const elapsedSec = Math.max((performance.now() - current.startedAt) / 1000, 0.001);
+      const avgSpeed = current.size / elapsedSec;
+
+      updateTransfer(current.id, (item) => ({
+        ...item,
+        status: 'completed',
+        transferredBytes: current.size,
+        progress: 100,
+        speedBytesPerSec: avgSpeed,
+        completedAt: Date.now(),
+        downloadUrl,
+      }));
+
+      if (incomingRef.current?.id === current.id) {
+        incomingRef.current = null;
+      }
+    },
+    [updateTransfer]
+  );
+
   const handleControlMessage = useCallback(
     (msg: DataChannelControlMessage) => {
       if (msg.type === 'file-meta') {
-        incomingRef.current = {
+        const incoming: IncomingTransferState = {
           id: msg.id,
           name: msg.name,
           size: msg.size,
           mimeType: msg.mimeType || 'application/octet-stream',
-          chunks: [],
+          totalChunks: msg.totalChunks,
+          chunks: new Array<Uint8Array | undefined>(msg.totalChunks),
+          receivedChunks: 0,
           receivedBytes: 0,
           startedAt: performance.now(),
           lastProgressUpdate: 0,
         };
+        incomingRef.current = incoming;
 
         const newItem: FileTransferItem = {
           id: msg.id,
@@ -239,33 +283,34 @@ export function useWebRTCFileTransfer() {
         };
 
         setTransfers((prev) => [newItem, ...prev]);
+
+        // Acknowledge metadata so sender starts streaming unordered chunks
+        if (dcRef.current?.readyState === 'open') {
+          const ack: DataChannelControlMessage = { type: 'file-meta-ack', id: msg.id };
+          dcRef.current.send(JSON.stringify(ack));
+        }
+
+        // Empty 0-byte file completes immediately
+        if (msg.totalChunks === 0) {
+          finalizeIncomingTransfer(incoming);
+        }
+        return;
+      }
+
+      if (msg.type === 'file-meta-ack') {
+        if (metaAckWaiterRef.current && metaAckWaiterRef.current.id === msg.id) {
+          metaAckWaiterRef.current.resolve();
+          metaAckWaiterRef.current = null;
+        }
         return;
       }
 
       if (msg.type === 'file-complete') {
         const current = incomingRef.current;
         if (!current || current.id !== msg.id) return;
-
-        const blob = new Blob(current.chunks, {
-          type: current.mimeType || 'application/octet-stream',
-        });
-        const downloadUrl = triggerFileDownload(blob, current.name);
-        createdUrlsRef.current.push(downloadUrl);
-
-        const elapsedSec = Math.max((performance.now() - current.startedAt) / 1000, 0.001);
-        const avgSpeed = current.size / elapsedSec;
-
-        updateTransfer(current.id, (item) => ({
-          ...item,
-          status: 'completed',
-          transferredBytes: current.size,
-          progress: 100,
-          speedBytesPerSec: avgSpeed,
-          completedAt: Date.now(),
-          downloadUrl,
-        }));
-
-        incomingRef.current = null;
+        if (current.receivedChunks >= current.totalChunks) {
+          finalizeIncomingTransfer(current);
+        }
         return;
       }
 
@@ -282,28 +327,37 @@ export function useWebRTCFileTransfer() {
         }));
       }
     },
-    [updateTransfer]
+    [finalizeIncomingTransfer, updateTransfer]
   );
 
   const handleBinaryChunk = useCallback(
-    (chunk: ArrayBuffer) => {
+    (packet: ArrayBuffer) => {
       const current = incomingRef.current;
-      if (!current) return;
+      if (!current || packet.byteLength < CHUNK_HEADER_BYTES) return;
 
-      current.chunks.push(chunk);
-      current.receivedBytes += chunk.byteLength;
+      const chunkIndex = new DataView(packet, 0, CHUNK_HEADER_BYTES).getUint32(0, true);
+      if (chunkIndex >= current.totalChunks || current.chunks[chunkIndex] !== undefined) {
+        return;
+      }
+
+      const payload = new Uint8Array(packet, CHUNK_HEADER_BYTES);
+      current.chunks[chunkIndex] = payload;
+      current.receivedChunks += 1;
+      current.receivedBytes += payload.byteLength;
+
+      if (current.receivedChunks >= current.totalChunks) {
+        finalizeIncomingTransfer(current);
+        return;
+      }
 
       const now = performance.now();
-      if (
-        now - current.lastProgressUpdate >= PROGRESS_THROTTLE_MS ||
-        current.receivedBytes >= current.size
-      ) {
+      if (now - current.lastProgressUpdate >= PROGRESS_THROTTLE_MS) {
         current.lastProgressUpdate = now;
         const elapsedSec = Math.max((now - current.startedAt) / 1000, 0.001);
         const speed = current.receivedBytes / elapsedSec;
         const progress =
           current.size > 0
-            ? Math.min(100, Math.round((current.receivedBytes / current.size) * 100))
+            ? Math.min(99, Math.round((current.receivedBytes / current.size) * 100))
             : 100;
 
         const transferId = current.id;
@@ -317,7 +371,7 @@ export function useWebRTCFileTransfer() {
         }));
       }
     },
-    [updateTransfer]
+    [finalizeIncomingTransfer, updateTransfer]
   );
 
   const setupDataChannel = useCallback(
@@ -697,7 +751,8 @@ export function useWebRTCFileTransfer() {
 
       try {
         const pc = createPeerConnection(targetId);
-        const dc = pc.createDataChannel('file-transfer', { ordered: true });
+        // Unordered + reliable (no maxRetransmits) eliminates SCTP head-of-line blocking on WAN/Wi-Fi
+        const dc = pc.createDataChannel('file-transfer', { ordered: false });
         setupDataChannel(dc);
 
         const offer = await pc.createOffer();
@@ -827,10 +882,13 @@ export function useWebRTCFileTransfer() {
       cancelActiveSendRef.current = false;
 
       const sctpMax = pcRef.current?.sctp?.maxMessageSize;
-      const chunkSize =
-        sctpMax && sctpMax > 0 ? Math.min(DEFAULT_CHUNK_SIZE, sctpMax) : 16 * 1024;
+      const maxPacketSize =
+        sctpMax && sctpMax > CHUNK_HEADER_BYTES
+          ? Math.min(TARGET_CHUNK_SIZE, sctpMax)
+          : 64 * 1024;
+      const payloadSize = maxPacketSize - CHUNK_HEADER_BYTES;
 
-      const totalChunks = Math.ceil(file.size / chunkSize);
+      const totalChunks = file.size > 0 ? Math.ceil(file.size / payloadSize) : 0;
       const startedAt = performance.now();
       let lastProgressUpdate = 0;
 
@@ -841,7 +899,11 @@ export function useWebRTCFileTransfer() {
       }));
 
       try {
-        // Send file metadata control message first
+        // Send file metadata and wait for receiver ack so unordered chunks map cleanly to preallocated slots
+        const ackPromise = new Promise<void>((resolve, reject) => {
+          metaAckWaiterRef.current = { id, resolve, reject };
+        });
+
         const metaMsg: DataChannelControlMessage = {
           type: 'file-meta',
           id,
@@ -851,9 +913,31 @@ export function useWebRTCFileTransfer() {
           totalChunks,
         };
         dc.send(JSON.stringify(metaMsg));
+        await ackPromise;
 
-        let offset = 0;
-        while (offset < file.size) {
+        // Reusable packet buffer avoids per-chunk allocations during streaming
+        const packetBuf = new ArrayBuffer(maxPacketSize);
+        const packetView = new Uint8Array(packetBuf);
+        const packetHeader = new DataView(packetBuf, 0, CHUNK_HEADER_BYTES);
+
+        // Align FileReader block reads to an exact multiple of payloadSize for zero cross-block stitching
+        const alignedBlockSize = Math.max(
+          payloadSize,
+          Math.floor(READ_BLOCK_SIZE / payloadSize) * payloadSize
+        );
+
+        let readOffset = 0;
+        let sentOffset = 0;
+        let chunkIndex = 0;
+
+        // Double-buffered prefetch: start reading first block immediately
+        let nextBlockPromise: Promise<ArrayBuffer> | null =
+          readOffset < file.size
+            ? readSliceAsArrayBuffer(file.slice(readOffset, readOffset + alignedBlockSize))
+            : null;
+        readOffset += alignedBlockSize;
+
+        while (nextBlockPromise !== null) {
           if (cancelActiveSendRef.current) {
             throw new Error('CANCELLED');
           }
@@ -861,12 +945,22 @@ export function useWebRTCFileTransfer() {
             throw new Error('CONNECTION_LOST');
           }
 
-          // Read a larger block with FileReader, then slice into DataChannel chunks in memory
-          const blockSlice = file.slice(offset, offset + READ_BLOCK_SIZE);
-          const blockBuffer = await readSliceAsArrayBuffer(blockSlice);
+          const blockBuffer = await nextBlockPromise;
 
+          // Prefetch the next block from disk while we stream the current block over WebRTC
+          if (readOffset < file.size && !cancelActiveSendRef.current) {
+            nextBlockPromise = readSliceAsArrayBuffer(
+              file.slice(readOffset, readOffset + alignedBlockSize)
+            );
+            readOffset += alignedBlockSize;
+          } else {
+            nextBlockPromise = null;
+          }
+
+          const blockBytes = new Uint8Array(blockBuffer);
           let blockOffset = 0;
-          while (blockOffset < blockBuffer.byteLength) {
+
+          while (blockOffset < blockBytes.byteLength) {
             if (cancelActiveSendRef.current) {
               throw new Error('CANCELLED');
             }
@@ -885,22 +979,26 @@ export function useWebRTCFileTransfer() {
               throw new Error('CONNECTION_LOST');
             }
 
-            const end = Math.min(blockOffset + chunkSize, blockBuffer.byteLength);
-            const chunk = new Uint8Array(blockBuffer, blockOffset, end - blockOffset);
-            dc.send(chunk);
+            const end = Math.min(blockOffset + payloadSize, blockBytes.byteLength);
+            const sliceLen = end - blockOffset;
 
+            packetHeader.setUint32(0, chunkIndex, true);
+            packetView.set(blockBytes.subarray(blockOffset, end), CHUNK_HEADER_BYTES);
+            dc.send(packetView.subarray(0, CHUNK_HEADER_BYTES + sliceLen));
+
+            chunkIndex += 1;
             blockOffset = end;
-            offset += chunk.byteLength;
+            sentOffset += sliceLen;
 
             const now = performance.now();
-            if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
+            if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS || sentOffset >= file.size) {
               lastProgressUpdate = now;
               const elapsedSec = Math.max((now - startedAt) / 1000, 0.001);
-              const speed = offset / elapsedSec;
+              const speed = sentOffset / elapsedSec;
               const progress =
-                file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
+                file.size > 0 ? Math.min(100, Math.round((sentOffset / file.size) * 100)) : 100;
 
-              const currentOffset = offset;
+              const currentOffset = sentOffset;
               updateTransfer(id, (item) => ({
                 ...item,
                 transferredBytes: currentOffset,
@@ -966,6 +1064,9 @@ export function useWebRTCFileTransfer() {
           }));
         }
       } finally {
+        if (metaAckWaiterRef.current && metaAckWaiterRef.current.id === id) {
+          metaAckWaiterRef.current = null;
+        }
         activeOutgoingIdRef.current = null;
         cancelActiveSendRef.current = false;
       }
@@ -1012,6 +1113,10 @@ export function useWebRTCFileTransfer() {
     (id: string) => {
       if (activeOutgoingIdRef.current === id) {
         cancelActiveSendRef.current = true;
+        if (metaAckWaiterRef.current && metaAckWaiterRef.current.id === id) {
+          metaAckWaiterRef.current.reject(new Error('CANCELLED'));
+          metaAckWaiterRef.current = null;
+        }
         if (activeFileReaderRef.current) {
           try {
             activeFileReaderRef.current.abort();

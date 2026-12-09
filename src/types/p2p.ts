@@ -43,6 +43,11 @@ export interface FileMetaMessage {
   totalChunks: number;
 }
 
+export interface FileMetaAckMessage {
+  type: 'file-meta-ack';
+  id: string;
+}
+
 export interface FileCompleteMessage {
   type: 'file-complete';
   id: string;
@@ -56,6 +61,7 @@ export interface FileCancelMessage {
 
 export type DataChannelControlMessage =
   | FileMetaMessage
+  | FileMetaAckMessage
   | FileCompleteMessage
   | FileCancelMessage;
 
