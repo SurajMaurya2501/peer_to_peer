@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import crypto from 'node:crypto';
 
@@ -34,10 +35,20 @@ function createUniquePeerId() {
   return id;
 }
 
-const wss = new WebSocketServer({ port: PORT });
+const server = http.createServer((req, res) => {
+  if (req.url === '/health' || req.url === '/') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', peers: peers.size }));
+    return;
+  }
+  res.writeHead(404);
+  res.end('Not Found');
+});
 
-wss.on('listening', () => {
-  console.log(`[Signaling] WebSocket server listening on ws://localhost:${PORT}`);
+const wss = new WebSocketServer({ server });
+
+server.listen(PORT, () => {
+  console.log(`[Signaling] HTTP + WebSocket server listening on port ${PORT}`);
 });
 
 wss.on('connection', (ws) => {
