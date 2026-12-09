@@ -1,5 +1,7 @@
 export type SignalingStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
+export type SignalingMode = 'cloud' | 'local';
+
 export type PeerConnectionStatus =
   | 'idle'
   | 'connecting'

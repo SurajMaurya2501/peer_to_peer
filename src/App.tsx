@@ -1,6 +1,7 @@
 import { AlertCircle, CheckCircle2, Info, Radio, ShieldCheck, X } from 'lucide-react';
 import { FileDropZone } from './components/FileDropZone';
 import { PeerIdCard } from './components/PeerIdCard';
+import { SignalingModeBar } from './components/SignalingModeBar';
 import { StatusBadge } from './components/StatusBadge';
 import { TransferList } from './components/TransferList';
 import { useWebRTCFileTransfer } from './hooks/useWebRTCFileTransfer';
@@ -10,6 +11,11 @@ export default function App() {
     peerId,
     remotePeerId,
     lastRemotePeerId,
+    signalingMode,
+    activeSignalingUrl,
+    customLocalUrl,
+    setSignalingMode,
+    setCustomLocalUrl,
     signalingStatus,
     peerStatus,
     transfers,
@@ -81,6 +87,14 @@ export default function App() {
 
         {/* Main Content */}
         <main className="flex-1 space-y-5">
+          <SignalingModeBar
+            mode={signalingMode}
+            activeUrl={activeSignalingUrl}
+            customLocalUrl={customLocalUrl}
+            onModeChange={setSignalingMode}
+            onCustomLocalUrlSave={setCustomLocalUrl}
+          />
+
           <PeerIdCard
             peerId={peerId}
             remotePeerId={remotePeerId}

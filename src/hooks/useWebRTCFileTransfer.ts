@@ -4,6 +4,7 @@ import type {
   FileTransferItem,
   NotificationBanner,
   PeerConnectionStatus,
+  SignalingMode,
   SignalingStatus,
 } from '../types/p2p';
 import { createTransferId, triggerFileDownload } from '../utils/format';
@@ -25,13 +26,56 @@ const RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
-function getSignalingUrl(): string {
-  const customUrl = import.meta.env.VITE_SIGNALING_URL as string | undefined;
-  if (customUrl && customUrl.trim().length > 0) {
-    return customUrl.trim();
+const STORAGE_MODE_KEY = 'peerdrop:signalingMode';
+const STORAGE_LOCAL_URL_KEY = 'peerdrop:customLocalUrl';
+
+function isLocalHostname(hostname: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname.startsWith('192.168.') ||
+    hostname.startsWith('10.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname) ||
+    hostname.endsWith('.local')
+  );
+}
+
+function getDefaultSignalingMode(): SignalingMode {
+  try {
+    const saved = window.localStorage.getItem(STORAGE_MODE_KEY);
+    if (saved === 'cloud' || saved === 'local') return saved;
+  } catch {
+    // Ignore storage errors
   }
+  const hasCloudEnv = Boolean((import.meta.env.VITE_SIGNALING_URL as string | undefined)?.trim());
+  if (!hasCloudEnv || isLocalHostname(window.location.hostname)) {
+    return 'local';
+  }
+  return 'cloud';
+}
+
+function getDefaultCustomLocalUrl(): string {
+  try {
+    return window.localStorage.getItem(STORAGE_LOCAL_URL_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function resolveSignalingUrl(mode: SignalingMode, customLocalUrl: string): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
+  const sameOriginUrl = `${protocol}//${window.location.host}/ws`;
+
+  if (mode === 'local') {
+    const trimmed = customLocalUrl.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+    return sameOriginUrl;
+  }
+
+  const cloudUrl = (import.meta.env.VITE_SIGNALING_URL as string | undefined)?.trim();
+  return cloudUrl && cloudUrl.length > 0 ? cloudUrl : sameOriginUrl;
 }
 
 interface QueuedOutgoingFile {
@@ -56,10 +100,32 @@ export function useWebRTCFileTransfer() {
   const [peerId, setPeerId] = useState<string>('');
   const [remotePeerId, setRemotePeerId] = useState<string | null>(null);
   const [lastRemotePeerId, setLastRemotePeerId] = useState<string | null>(null);
+  const [signalingMode, setSignalingModeState] = useState<SignalingMode>(getDefaultSignalingMode);
+  const [customLocalUrl, setCustomLocalUrlState] = useState<string>(getDefaultCustomLocalUrl);
   const [signalingStatus, setSignalingStatus] = useState<SignalingStatus>('connecting');
   const [peerStatus, setPeerStatus] = useState<PeerConnectionStatus>('idle');
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [banner, setBanner] = useState<NotificationBanner | null>(null);
+
+  const activeSignalingUrl = resolveSignalingUrl(signalingMode, customLocalUrl);
+
+  const setSignalingMode = useCallback((mode: SignalingMode) => {
+    setSignalingModeState(mode);
+    try {
+      window.localStorage.setItem(STORAGE_MODE_KEY, mode);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const setCustomLocalUrl = useCallback((url: string) => {
+    setCustomLocalUrlState(url);
+    try {
+      window.localStorage.setItem(STORAGE_LOCAL_URL_KEY, url);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -643,7 +709,7 @@ export function useWebRTCFileTransfer() {
     const connectWebSocket = () => {
       if (isUnmountedRef.current) return;
 
-      const url = getSignalingUrl();
+      const url = activeSignalingUrl;
       setSignalingStatus(reconnectAttemptsRef.current > 0 ? 'reconnecting' : 'connecting');
 
       const ws = new WebSocket(url);
@@ -729,7 +795,7 @@ export function useWebRTCFileTransfer() {
       createdUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       createdUrlsRef.current = [];
     };
-  }, [cleanupPeerConnection, handleSignalingMessage]);
+  }, [activeSignalingUrl, cleanupPeerConnection, handleSignalingMessage]);
 
   const connectToPeer = useCallback(
     async (rawTargetId: string) => {
@@ -1160,6 +1226,11 @@ export function useWebRTCFileTransfer() {
     peerId,
     remotePeerId,
     lastRemotePeerId,
+    signalingMode,
+    activeSignalingUrl,
+    customLocalUrl,
+    setSignalingMode,
+    setCustomLocalUrl,
     signalingStatus,
     peerStatus,
     transfers,

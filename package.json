@@ -8,6 +8,7 @@
     "dev:web": "vite",
     "dev:signaling": "node server/signaling.js",
     "build": "tsc -b && vite build",
+    "local": "npm run build && node server/signaling.js",
     "preview": "vite preview",
     "start:signaling": "node server/signaling.js"
   },

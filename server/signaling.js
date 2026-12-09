@@ -1,8 +1,26 @@
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import crypto from 'node:crypto';
 
 const PORT = Number(process.env.SIGNALING_PORT || process.env.PORT || 8080);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DIST_DIR = path.resolve(__dirname, '..', 'dist');
+const HAS_DIST = fs.existsSync(path.join(DIST_DIR, 'index.html'));
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
 
 // Human-friendly alphabet (no 0/O/1/I/L ambiguity)
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -16,6 +34,20 @@ function generatePeerId() {
     part2 += ALPHABET[bytes[i + 4] % ALPHABET.length];
   }
   return `${part1}-${part2}`;
+}
+
+function getLanUrls(port) {
+  const urls = [];
+  const nets = os.networkInterfaces();
+  for (const iface of Object.values(nets)) {
+    if (!iface) continue;
+    for (const addr of iface) {
+      if (addr.family === 'IPv4' && !addr.internal) {
+        urls.push(`http://${addr.address}:${port}`);
+      }
+    }
+  }
+  return urls;
 }
 
 /** @type {Map<string, WebSocket & { peerId?: string; pairedWith?: string | null; isAlive?: boolean }>} */
@@ -36,19 +68,52 @@ function createUniquePeerId() {
 }
 
 const server = http.createServer((req, res) => {
-  if (req.url === '/health' || req.url === '/') {
+  const urlPath = (req.url || '/').split('?')[0];
+
+  if (urlPath === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', peers: peers.size }));
     return;
   }
+
+  // Serve built frontend from dist/ when running in local/hotspot mode
+  if (HAS_DIST) {
+    const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
+    let filePath = path.join(DIST_DIR, safePath === '/' ? 'index.html' : safePath);
+
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(DIST_DIR, 'index.html');
+    }
+
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  if (urlPath === '/') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'ok', peers: peers.size }));
+    return;
+  }
+
   res.writeHead(404);
   res.end('Not Found');
 });
 
 const wss = new WebSocketServer({ server });
 
-server.listen(PORT, () => {
-  console.log(`[Signaling] HTTP + WebSocket server listening on port ${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[Signaling] Server listening on http://localhost:${PORT}`);
+  if (HAS_DIST) {
+    const lanUrls = getLanUrls(PORT);
+    console.log('[Local Mode] Serving web app + signaling from a single port:');
+    if (lanUrls.length > 0) {
+      lanUrls.forEach((u) => console.log(`  → Open on other device: ${u}`));
+    } else {
+      console.log('  → Connect to a Wi-Fi/hotspot network to see your LAN IP.');
+    }
+  }
 });
 
 wss.on('connection', (ws) => {
