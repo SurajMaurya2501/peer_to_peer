@@ -27,31 +27,6 @@ function sendJson(ws, payload) {
   }
 }
 
-// Relay frame layout: [9-byte peer ID][4-byte chunk index][payload]
-// Sender writes the target peer ID; server rewrites it to the sender's ID before forwarding.
-const PEER_ID_BYTES = 9;
-const RELAY_MIN_FRAME_BYTES = PEER_ID_BYTES + 4;
-
-function forwardRelayFrame(ws, raw) {
-  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-  if (buf.length < RELAY_MIN_FRAME_BYTES) return;
-
-  const targetId = buf.toString('ascii', 0, PEER_ID_BYTES);
-  const targetWs = peers.get(targetId);
-  if (!targetWs || targetWs.readyState !== WebSocket.OPEN) {
-    sendJson(ws, {
-      type: 'error',
-      code: 'PEER_NOT_FOUND',
-      target: targetId,
-      message: `Peer "${targetId}" was not found or is offline.`,
-    });
-    return;
-  }
-
-  buf.write(ws.peerId, 0, PEER_ID_BYTES, 'ascii');
-  targetWs.send(buf, { binary: true });
-}
-
 function createUniquePeerId() {
   let id = generatePeerId();
   while (peers.has(id)) {
@@ -94,13 +69,7 @@ wss.on('connection', (ws) => {
     ws.isAlive = true;
   });
 
-  ws.on('message', (raw, isBinary) => {
-    // Binary frames are file chunks being relayed when the direct WebRTC link is blocked
-    if (isBinary) {
-      forwardRelayFrame(ws, raw);
-      return;
-    }
-
+  ws.on('message', (raw) => {
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -150,18 +119,6 @@ wss.on('connection', (ws) => {
         code: 'PEER_NOT_FOUND',
         target: targetId,
         message: `Peer "${targetId}" was not found or is offline.`,
-      });
-      return;
-    }
-
-    if (msg.type === 'relay-control') {
-      // Pair the peers so a disconnect is reported as 'peer-left'
-      ws.pairedWith = targetId;
-      targetWs.pairedWith = peerId;
-      sendJson(targetWs, {
-        type: 'relay-control',
-        from: peerId,
-        payload: msg.payload,
       });
       return;
     }
