@@ -79,7 +79,7 @@ export function FileDropZone({ disabled, onFilesSelected }: FileDropZoneProps) {
         <p className="mt-1.5 text-sm text-slate-400">
           {disabled
             ? 'Files are streamed directly peer-to-peer over an encrypted WebRTC DataChannel—never uploaded to a server.'
-            : 'Select one or multiple files. They are sliced into 16 KB chunks using FileReader and downloaded automatically on the receiving end.'}
+            : 'Select one or multiple files. They are streamed in chunks using FileReader and downloaded automatically on the receiving end.'}
         </p>
 
         <label

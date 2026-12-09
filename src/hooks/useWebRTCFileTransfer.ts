@@ -8,9 +8,10 @@ import type {
 } from '../types/p2p';
 import { createTransferId, triggerFileDownload } from '../utils/format';
 
-const CHUNK_SIZE = 16 * 1024; // 16 KB chunks for broad WebRTC DataChannel compatibility
-const MAX_BUFFERED_AMOUNT = 256 * 1024; // 256 KB backpressure high-water mark
-const BUFFERED_LOW_THRESHOLD = 64 * 1024; // 64 KB low-water mark
+const DEFAULT_CHUNK_SIZE = 64 * 1024; // 64 KB DataChannel chunks (capped by SCTP maxMessageSize)
+const READ_BLOCK_SIZE = 2 * 1024 * 1024; // Read 2 MB blocks via FileReader to minimize async overhead
+const MAX_BUFFERED_AMOUNT = 4 * 1024 * 1024; // 4 MB high-water mark to keep WAN links saturated
+const BUFFERED_LOW_THRESHOLD = 1 * 1024 * 1024; // 1 MB low-water mark to avoid pipeline stalls
 const PROGRESS_THROTTLE_MS = 100;
 const ICE_DISCONNECT_GRACE_MS = 6000;
 const CONNECT_TIMEOUT_MS = 20000;
@@ -825,7 +826,11 @@ export function useWebRTCFileTransfer() {
       activeOutgoingIdRef.current = id;
       cancelActiveSendRef.current = false;
 
-      const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+      const sctpMax = pcRef.current?.sctp?.maxMessageSize;
+      const chunkSize =
+        sctpMax && sctpMax > 0 ? Math.min(DEFAULT_CHUNK_SIZE, sctpMax) : 16 * 1024;
+
+      const totalChunks = Math.ceil(file.size / chunkSize);
       const startedAt = performance.now();
       let lastProgressUpdate = 0;
 
@@ -856,38 +861,53 @@ export function useWebRTCFileTransfer() {
             throw new Error('CONNECTION_LOST');
           }
 
-          if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-            await waitForBufferDrain(dc);
-          }
+          // Read a larger block with FileReader, then slice into DataChannel chunks in memory
+          const blockSlice = file.slice(offset, offset + READ_BLOCK_SIZE);
+          const blockBuffer = await readSliceAsArrayBuffer(blockSlice);
 
-          if (cancelActiveSendRef.current) {
-            throw new Error('CANCELLED');
-          }
+          let blockOffset = 0;
+          while (blockOffset < blockBuffer.byteLength) {
+            if (cancelActiveSendRef.current) {
+              throw new Error('CANCELLED');
+            }
+            if (dc.readyState !== 'open') {
+              throw new Error('CONNECTION_LOST');
+            }
 
-          const slice = file.slice(offset, offset + CHUNK_SIZE);
-          const buffer = await readSliceAsArrayBuffer(slice);
+            if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+              await waitForBufferDrain(dc);
+            }
 
-          if (dc.readyState !== 'open') {
-            throw new Error('CONNECTION_LOST');
-          }
+            if (cancelActiveSendRef.current) {
+              throw new Error('CANCELLED');
+            }
+            if (dc.readyState !== 'open') {
+              throw new Error('CONNECTION_LOST');
+            }
 
-          dc.send(buffer);
-          offset += buffer.byteLength;
+            const end = Math.min(blockOffset + chunkSize, blockBuffer.byteLength);
+            const chunk = new Uint8Array(blockBuffer, blockOffset, end - blockOffset);
+            dc.send(chunk);
 
-          const now = performance.now();
-          if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
-            lastProgressUpdate = now;
-            const elapsedSec = Math.max((now - startedAt) / 1000, 0.001);
-            const speed = offset / elapsedSec;
-            const progress = file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
+            blockOffset = end;
+            offset += chunk.byteLength;
 
-            const currentOffset = offset;
-            updateTransfer(id, (item) => ({
-              ...item,
-              transferredBytes: currentOffset,
-              progress,
-              speedBytesPerSec: speed,
-            }));
+            const now = performance.now();
+            if (now - lastProgressUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
+              lastProgressUpdate = now;
+              const elapsedSec = Math.max((now - startedAt) / 1000, 0.001);
+              const speed = offset / elapsedSec;
+              const progress =
+                file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
+
+              const currentOffset = offset;
+              updateTransfer(id, (item) => ({
+                ...item,
+                transferredBytes: currentOffset,
+                progress,
+                speedBytesPerSec: speed,
+              }));
+            }
           }
         }
 
