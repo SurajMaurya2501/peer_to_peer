@@ -76,6 +76,15 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (urlPath === '/api/local-info') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.end(JSON.stringify({ lanUrls: getLanUrls(PORT) }));
+    return;
+  }
+
   // Serve built frontend from dist/ when running in local/hotspot mode
   if (HAS_DIST) {
     const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');

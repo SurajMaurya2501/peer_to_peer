@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { AlertCircle, CheckCircle2, Info, Radio, ShieldCheck, X } from 'lucide-react';
 import { FileDropZone } from './components/FileDropZone';
 import { PeerIdCard } from './components/PeerIdCard';
@@ -28,6 +29,18 @@ export default function App() {
     cancelTransfer,
     clearCompletedTransfers,
   } = useWebRTCFileTransfer();
+
+  // Auto-connect if opened via a scanned QR code (?peer=XXXX-XXXX)
+  const autoConnectedRef = useRef(false);
+  useEffect(() => {
+    if (autoConnectedRef.current || signalingStatus !== 'connected' || !peerId) return;
+    const params = new URLSearchParams(window.location.search);
+    const targetPeer = params.get('peer')?.trim().toUpperCase();
+    if (targetPeer && targetPeer !== peerId) {
+      autoConnectedRef.current = true;
+      void connectToPeer(targetPeer);
+    }
+  }, [connectToPeer, peerId, signalingStatus]);
 
   const bannerStyles = {
     info: 'border-sky-500/30 bg-sky-500/10 text-sky-200',
@@ -89,6 +102,7 @@ export default function App() {
         <main className="flex-1 space-y-5">
           <SignalingModeBar
             mode={signalingMode}
+            peerId={peerId}
             activeUrl={activeSignalingUrl}
             customLocalUrl={customLocalUrl}
             onModeChange={setSignalingMode}
